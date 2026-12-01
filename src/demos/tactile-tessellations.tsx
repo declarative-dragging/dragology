@@ -224,8 +224,11 @@ function getStrokeColor(kind: ShapeKind) {
 
 // --- The draggable ---
 
-const draggable: Draggable<State> = ({ state, d, draggedId }) => {
-  return (
+/** `trashPos`: where the trash sits (the slideshow moves it from under its code) */
+export function makeDraggable({
+  trashPos = Vec2(540, 10),
+}: { trashPos?: Vec2 } = {}): Draggable<State> {
+  return ({ state, d, draggedId }) => (
     <g>
       {/* Canvas shapes */}
       {state.shapes.map((shape, i) => {
@@ -271,7 +274,7 @@ const draggable: Draggable<State> = ({ state, d, draggedId }) => {
       })}
 
       {/* Trash bin */}
-      <g id="trash-bin" transform={translate(540, 10)}>
+      <g id="trash-bin" transform={translate(trashPos)}>
         <rect
           width={50}
           height={50}
@@ -339,9 +342,11 @@ const draggable: Draggable<State> = ({ state, d, draggedId }) => {
       ))}
     </g>
   );
-};
+}
 
-export { draggable };
+const draggable = makeDraggable();
+
+export { draggable, initialState };
 
 export default demo(
   () => (
