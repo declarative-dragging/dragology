@@ -674,11 +674,15 @@ const PAIR_W = 170;
 const PAREN_ORIGIN = Vec2(265, 270);
 const PAREN_ADV = 18;
 
-const LAT_ORIGIN = Vec2(40, 350);
+// The plane tree hangs below the pairing, sharing its x axis.
+const PLANE_Y = 350;
+const PLANE_DY = 24;
+
+const latOrigin = (n: number) => Vec2(40, PLANE_Y + n * PLANE_DY + 65);
 const LAT_W = 560;
 const LEVEL_DY = 46;
 const latticeHeight = (n: number) => ((n * (n - 1)) / 2) * LEVEL_DY;
-const canvasHeight = (n: number) => LAT_ORIGIN.y + latticeHeight(n) + 30;
+const canvasHeight = (n: number) => latOrigin(n).y + latticeHeight(n) + 30;
 
 function polygonVertex(k: number, m: number, r = POLY_R): Vec2 {
   return Vec2.polarDeg(r, 90 + 180 / m + (k * 360) / m);
@@ -1028,36 +1032,41 @@ function dyckView(
 }
 
 // The pairing matches each up-step of the Dyck path with its down-step:
-// one arc per node, nested like the humps.
+// one arc per node, nested like the humps. Its arcs are the plane tree's
+// nodes (below), so it takes the same drags.
 function pairingView(
   state: State,
   infos: Map<string, NodeInfo>,
   d: DragSpecBuilder<State>,
   n: number,
+  mode: PlaneDrag,
 ): Svgx {
   const u = PAIR_W / (2 * n);
-  const steps = dyckSteps(state.root);
   const pointX = (k: number) => (k + 0.5) * u;
-  let depth = 0;
-  const depthAt = steps.map((s) => (s.dir === "U" ? depth++ : --depth));
+  const { span } = planeLayout(state.root);
+  const arc = (id: string) => {
+    const { i, j } = span.get(id)!;
+    const r = (pointX(j) - pointX(i)) / 2;
+    return { c: pointX(i) + r, r };
+  };
   return (
     <g transform={translate(PAIR_ORIGIN)}>
-      {[...infos.values()].map((info) => {
-        const id = info.node.id;
-        const i = steps.findIndex((s) => s.id === id && s.dir === "U");
-        const j = steps.findIndex((s) => s.id === id && s.dir === "D");
-        const radius = (pointX(j) - pointX(i)) / 2;
-        const moves = humpMoves(state, info);
+      {[...span.keys()].map((id) => {
+        const { c, r } = arc(id);
+        const drag =
+          mode === "subtree"
+            ? () => d.between(subtreeMoves(state, id))
+            : planeDrag(state, infos, d, mode, id);
         return (
           <g
             id={`arc-${id}`}
             // a unit semicircle, placed and sized by the transform so a
             // grabbed point follows the arc as it moves and resizes
-            transform={translate(pointX(i) + radius, 0) + scale(radius)}
+            transform={translate(c, 0) + scale(r)}
             // nested arcs draw over the ones around them
-            dragologyZIndex={depthAt[i]}
-            style={{ cursor: moves.length > 0 ? "grab" : "default" }}
-            dragologyOnDrag={moves.length > 0 && (() => slideSpec(d, moves))}
+            dragologyZIndex={span.get(id)!.depth}
+            style={{ cursor: drag ? "grab" : "default" }}
+            dragologyOnDrag={drag}
           >
             <path
               d="M -1 0 A 1 1 0 0 1 1 0 Z"
@@ -1072,6 +1081,188 @@ function pairingView(
       {_.range(2 * n).map((k) => (
         <circle transform={translate(pointX(k), 0)} r={2.5} fill={EDGE_COLOR} />
       ))}
+    </g>
+  );
+}
+
+// The plane tree (ordered tree with n + 1 nodes, any number of children
+// per node): each node's children are its right subtree, and its
+// preceding siblings are its left subtree. So the Dyck path is the
+// tree's depth-first walk (up into a node, down out of it), and each
+// node sits centered under its arc in the pairing. The root is the one
+// extra node. A rotation moves a node into its preceding sibling as
+// that sibling's last child, or, the other way, moves a last child out
+// to just after its parent – the same moves as sliding the arc.
+
+/** A plane-tree node; `node` is null for the root. */
+type PlaneNode = { node: Node | null; children: PlaneNode[] };
+
+function planeForest(t: Tree): PlaneNode[] {
+  if (t.type === "leaf") return [];
+  return [...planeForest(t.left), { node: t, children: planeForest(t.right) }];
+}
+
+function binaryFromForest(forest: PlaneNode[]): Tree {
+  if (forest.length === 0) return LEAF;
+  const last = forest[forest.length - 1];
+  return {
+    ...last.node!,
+    left: binaryFromForest(forest.slice(0, -1)),
+    right: binaryFromForest(last.children),
+  };
+}
+
+/**
+ * Every state from moving node `id`, with its subtree, to any spot in
+ * the plane tree: as any child of any node outside the subtree. Every
+ * node keeps its id; if a different node ends up as the binary root, it
+ * trades edge ids with the old root, since "root" is the root's edge.
+ */
+function subtreeMoves(state: State, id: string): State[] {
+  let moved: PlaneNode | null = null;
+  const remove = (p: PlaneNode): PlaneNode => ({
+    ...p,
+    children: p.children
+      .filter((c) => {
+        if (c.node!.id !== id) return true;
+        moved = c;
+        return false;
+      })
+      .map(remove),
+  });
+  const rest = remove({ node: null, children: planeForest(state.root) });
+  const subtree = moved!;
+  const insertions = (p: PlaneNode): PlaneNode[] => [
+    ..._.range(p.children.length + 1).map((i) => ({
+      ...p,
+      children: [...p.children.slice(0, i), subtree, ...p.children.slice(i)],
+    })),
+    ...p.children.flatMap((c, i) =>
+      insertions(c).map((variant) => ({
+        ...p,
+        children: p.children.map((other, j) => (j === i ? variant : other)),
+      })),
+    ),
+  ];
+  return insertions(rest).map((plane) => {
+    let root = binaryFromForest(plane.children) as Node;
+    if (root.id !== state.root.id) {
+      root = setNode(root, state.root.id, { edgeId: root.edgeId }) as Node;
+      root = { ...root, edgeId: "root" };
+    }
+    return { root };
+  });
+}
+
+type PlaneDrag = "rotate" | "subtree";
+
+/**
+ * The plane tree's shape: each node's children in order ("root" for
+ * the root), and each node's span of the Dyck path (its up-step i and
+ * down-step j) and depth (1 for the root's children).
+ */
+function planeLayout(root: Node) {
+  const span = new Map<string, { i: number; j: number; depth: number }>();
+  const childrenOf = new Map<string, string[]>([["root", []]]);
+  const stack: { id: string; i: number }[] = [{ id: "root", i: -1 }];
+  dyckSteps(root).forEach((s, k) => {
+    if (s.dir === "U") {
+      childrenOf.get(stack[stack.length - 1].id)!.push(s.id);
+      childrenOf.set(s.id, []);
+      stack.push({ id: s.id, i: k });
+    } else {
+      const { i } = stack.pop()!;
+      span.set(s.id, { i, j: k, depth: stack.length });
+    }
+  });
+  return { span, childrenOf };
+}
+
+/** The drag of a plane-tree node, or of its arc in the pairing. */
+function planeDrag(
+  state: State,
+  infos: Map<string, NodeInfo>,
+  d: DragSpecBuilder<State>,
+  mode: PlaneDrag,
+  id: string,
+) {
+  if (id === "root") return undefined;
+  if (mode === "subtree") {
+    return () =>
+      d.closest(subtreeMoves(state, id)).withFloating({ ghost: true });
+  }
+  const moves = humpMoves(state, infos.get(id)!);
+  return moves.length > 0 ? () => slideSpec(d, moves) : undefined;
+}
+
+function planeTreeView(
+  state: State,
+  infos: Map<string, NodeInfo>,
+  d: DragSpecBuilder<State>,
+  n: number,
+  draggedId: string | null,
+  mode: PlaneDrag,
+): Svgx {
+  const u = PAIR_W / (2 * n);
+  const { span, childrenOf } = planeLayout(state.root);
+  // each node sits under the middle of its arc, (i + 0.5)u to (j + 0.5)u
+  const pos = new Map<string, Vec2>([["root", Vec2(n * u, 0)]]);
+  for (const [id, { i, j, depth }] of span) {
+    pos.set(id, Vec2(((i + j + 1) / 2) * u, depth * PLANE_DY));
+  }
+  // To move a subtree, each node's group holds its children's, so the
+  // whole subtree floats with it. Rotations reparent nodes mid-drag, so
+  // there every node is positioned on its own.
+  const nested = mode === "subtree";
+  const R = 7;
+  // Edges stop at the circles' outer edges rather than running under
+  // them, so they don't show through when the ghost of a dragged subtree
+  // draws each of its layers half-transparent.
+  const edge = (parent: string, child: string, frame: Vec2) => {
+    const a = pos.get(parent)!.sub(frame);
+    const b = pos.get(child)!.sub(frame);
+    const gap = b.sub(a).withLen(R + 1);
+    return (
+      <line
+        id={`plane-edge-${child}`}
+        {...a.add(gap).xy1()}
+        {...b.sub(gap).xy2()}
+        stroke={EDGE_COLOR}
+        strokeWidth={2.5}
+      />
+    );
+  };
+  const nodeGroup = (id: string, frame: Vec2): Svgx => {
+    const p = pos.get(id)!;
+    const kids = childrenOf.get(id)!;
+    const drag = planeDrag(state, infos, d, mode, id);
+    return (
+      <g
+        id={`plane-${id}`}
+        transform={translate(p.sub(frame))}
+        dragologyZIndex={draggedId === `plane-${id}` ? 2 : 1}
+        style={{ cursor: drag ? "grab" : "default" }}
+        dragologyOnDrag={drag}
+      >
+        {nested && kids.map((c) => edge(id, c, p))}
+        <circle
+          r={R}
+          fill={id === "root" ? "white" : nodeFill(id)}
+          stroke={id === "root" ? EDGE_COLOR : nodeStroke(id)}
+          strokeWidth={2}
+        />
+        {nested && kids.map((c) => nodeGroup(c, p))}
+      </g>
+    );
+  };
+  return (
+    <g transform={translate(PAIR_ORIGIN.x, PLANE_Y)}>
+      {nested
+        ? nodeGroup("root", Vec2(0))
+        : [...childrenOf.entries()].flatMap(([id, kids]) => [
+            ...kids.map((c) => edge(id, c, Vec2(0))),
+            nodeGroup(id, Vec2(0)),
+          ])}
     </g>
   );
 }
@@ -1202,6 +1393,7 @@ function latticeView(
 ): Svgx {
   const miniR = n <= 4 ? 14 : 11;
   const lattice = getLattice(n, LAT_W, latticeHeight(n), miniR);
+  const LAT_ORIGIN = latOrigin(n);
   const currentKey = shapeKey(state.root);
   const current = lattice.byKey.get(currentKey)!;
   const moves = [...infos.values()]
@@ -1301,6 +1493,7 @@ function makeDraggable(
   n: number,
   showLatticeColors: boolean,
   dyckTiles: DyckTiles,
+  planeDrag: PlaneDrag,
 ): Draggable<State> {
   return ({ state, d, draggedId }) => {
     const infos = analyze(state.root);
@@ -1313,10 +1506,12 @@ function makeDraggable(
         {label(Vec2(DYCK_ORIGIN.x - 10, 30), "dyck path")}
         {dyckView(state, infos, d, n, dyckTiles)}
         {label(Vec2(PAIR_ORIGIN.x - 10, 215), "pairing")}
-        {pairingView(state, infos, d, n)}
+        {pairingView(state, infos, d, n, planeDrag)}
+        {label(Vec2(PAIR_ORIGIN.x - 10, PLANE_Y - 22), "plane tree")}
+        {planeTreeView(state, infos, d, n, draggedId, planeDrag)}
         {label(PAREN_ORIGIN.add(Vec2(-15, -24)), "parenthesization")}
         {parenView(state, infos, d)}
-        {label(Vec2(20, LAT_ORIGIN.y - 30), "tamari lattice")}
+        {label(Vec2(20, latOrigin(n).y - 30), "tamari lattice")}
         {latticeView(state, infos, d, n, draggedId, showLatticeColors)}
       </g>
     );
@@ -1328,22 +1523,31 @@ export default demo(
     const [n, setN] = useState(4);
     const [showLatticeColors, setShowLatticeColors] = useState(false);
     const [dyckTiles, setDyckTiles] = useState<DyckTiles>("strips");
+    const [planeDrag, setPlaneDrag] = useState<PlaneDrag>("subtree");
     const draggable = useMemo(
-      () => makeDraggable(n, showLatticeColors, dyckTiles),
-      [n, showLatticeColors, dyckTiles],
+      () => makeDraggable(n, showLatticeColors, dyckTiles, planeDrag),
+      [n, showLatticeColors, dyckTiles, planeDrag],
     );
     return (
       <DemoWithConfig>
         <div>
           <DemoNotes>
-            Six views of one Catalan object, all drawn from a single state. Drag
-            a <b>diagonal</b> to flip it, drag a <b>tree node</b> up to rotate
-            it, slide a <b>hump</b> of the Dyck path diagonally (a rotation
-            moves a whole excursion past a down-step – the Tamari move, not a
-            single peak flip) or its <b>arc</b> in the pairing, or slide a{" "}
-            <b>parenthesis</b>. Every view animates the same move. Colors follow
-            identity: each tree node shares its color with its triangle, its
-            tile of the Dyck path, and its arc in the pairing. Below, the Tamari
+            Seven views of one Catalan object, all drawn from a single state.
+            Drag a <b>diagonal</b> to flip it, drag a <b>tree node</b> up to
+            rotate it, slide a <b>hump</b> of the Dyck path diagonally (a
+            rotation moves a whole excursion past a down-step – the Tamari move,
+            not a single peak flip), or slide a <b>parenthesis</b>. The{" "}
+            <b>plane tree</b> is a general tree: n + 1 nodes, any number of
+            children each. It&apos;s the pairing&apos;s nesting, with each node
+            under its arc. Drag a node and its subtree to any spot, or slide an{" "}
+            <b>arc</b> between the spots it can move to. That&apos;s not one
+            rotation, so the other views can change a lot, but every node keeps
+            its color. (With &ldquo;Plane tree &amp; arc drag&rdquo; set to
+            &ldquo;rotations&rdquo;, nodes and arcs move only by rotations: into
+            the left sibling, or a last child out past its parent.) Every view
+            animates the same move. Colors follow identity: each tree node
+            shares its color with its triangle, its tile of the Dyck path, its
+            arc in the pairing, and its plane-tree node. Below, the Tamari
             lattice: drag the ring along edges to walk the flip graph (left comb
             at the bottom, right comb at the top). With &ldquo;Color lattice
             edges&rdquo; on, edges are colored by which two operator slots the
@@ -1381,17 +1585,34 @@ export default demo(
               t === "strips" ? "diagonal strips" : "horizontal bands"
             }
           />
+          <ConfigSelect
+            label="Plane tree & arc drag"
+            value={planeDrag}
+            onChange={setPlaneDrag}
+            options={["rotate", "subtree"] as const}
+            stringifyOption={(m) =>
+              m === "rotate" ? "rotations" : "move subtrees anywhere"
+            }
+          />
         </ConfigPanel>
       </DemoWithConfig>
     );
   },
   {
-    // The band tiling is only reachable from the config panel.
-    fuzz: (["strips", "bands"] as const).map((tiles) => ({
-      name: tiles,
-      draggable: makeDraggable(4, false, tiles),
-      initialState: initialState(4),
-    })),
+    // The band tiling and rotation drags are only reachable from the
+    // config panel.
+    fuzz: [
+      ...(["strips", "bands"] as const).map((tiles) => ({
+        name: tiles,
+        draggable: makeDraggable(4, false, tiles, "rotate"),
+        initialState: initialState(4),
+      })),
+      {
+        name: "subtree",
+        draggable: makeDraggable(4, false, "strips", "subtree"),
+        initialState: initialState(4),
+      },
+    ],
     tags: [
       "d.between",
       "d.closest",
