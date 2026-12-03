@@ -19,11 +19,11 @@ import { draggableLine, path, scale, translate } from "../svgx/helpers";
 //
 // The canonical representation is a full binary tree with n internal
 // nodes. Each internal node has a persistent `id` (it corresponds to a
-// triangle, a tree node, and a hump of the Dyck path) and a persistent
-// `edgeId` for the edge to its parent (it corresponds to a diagonal, a
-// tree edge, and a pair of parentheses). A rotation keeps both nodes'
-// `id`s and swaps their `edgeId`s – that's what makes the flipped
-// diagonal / sliding paren pair animate as a single object.
+// triangle, a tree node, a hump of the Dyck path, and a pair of
+// parentheses) and a persistent `edgeId` for the edge to its parent (it
+// corresponds to a diagonal and a tree edge). A rotation keeps both
+// nodes' `id`s and swaps their `edgeId`s – that's what makes the flipped
+// diagonal animate as a single object.
 
 type Leaf = { type: "leaf" };
 type Node = {
@@ -307,27 +307,10 @@ function shapeKey(t: Tree): string {
     .join("");
 }
 
-type Token =
-  | { kind: "letter"; index: number }
-  | { kind: "open" | "close"; edgeId: string };
-function parenTokens(root: Node): Token[] {
-  let leaf = 0;
-  function go(t: Tree, isRoot: boolean): Token[] {
-    if (t.type === "leaf") return [{ kind: "letter", index: leaf++ }];
-    return [
-      ...(isRoot ? [] : [{ kind: "open", edgeId: t.edgeId } as Token]),
-      ...go(t.left, false),
-      ...go(t.right, false),
-      ...(isRoot ? [] : [{ kind: "close", edgeId: t.edgeId } as Token]),
-    ];
-  }
-  return go(root, true);
-}
-
 // # Colors
 //
-// Only nodes are colored (pastel triangles, tree nodes, Dyck bands).
-// Edges (diagonals, tree edges, paren pairs) are all one neutral color:
+// Only nodes are colored (pastel triangles, tree nodes, Dyck bands,
+// paren pairs). Edges (diagonals, tree edges) are all one neutral color:
 // a node's color is canonical, while an edge's identity isn't (going
 // around a cycle of flips permutes them), so coloring edges makes them
 // shift hue or shuffle.
@@ -671,11 +654,15 @@ const DYCK_W = 170;
 const PAIR_ORIGIN = Vec2(520, 305);
 const PAIR_W = 170;
 
-const PAREN_ORIGIN = Vec2(265, 270);
-const PAREN_ADV = 18;
+// The binary tree's parentheses sit among its leaves: from a leaf to
+// the nearest paren beside it, and between neighboring parens.
+const PAREN_PAD = 9;
+const PAREN_ADV = 6.5;
 
-// The plane tree hangs below the pairing, sharing its x axis.
-const PLANE_Y = 350;
+// The balanced parentheses and the plane tree hang below the pairing,
+// sharing its x axis.
+const BALANCED_Y = PAIR_ORIGIN.y + 20;
+const PLANE_Y = BALANCED_Y + 45;
 const PLANE_DY = 24;
 
 const latOrigin = (n: number) => Vec2(40, PLANE_Y + n * PLANE_DY + 65);
@@ -796,6 +783,48 @@ function polygonView(
   );
 }
 
+/**
+ * The rotations that move one of a node's parens in the bracketing. At
+ * most one each way, so the pointer's direction picks one. An opening
+ * paren moves just as the node's Dyck hump does.
+ */
+function parenMoves(
+  state: State,
+  info: NodeInfo,
+  kind: "open" | "close",
+): Move[] {
+  if (kind === "open") return humpMoves(state, info);
+  const moves: Move[] = [];
+  // ")" slides right: this node is a left child
+  if (info.side === "left") moves.push(flipMove(state, info.node.id));
+  // ")" slides left: this node's right child is internal
+  if (info.node.right.type === "node")
+    moves.push(flipMove(state, info.node.right.id));
+  return moves;
+}
+
+/**
+ * How far a node's parens sit from its first and last leaves, in px. A
+ * gap between two leaves holds the closing parens of the nodes ending on
+ * its left (innermost nearest the leaf) and the opening parens of those
+ * starting on its right (likewise), so the bracketing reads left to
+ * right among the leaves.
+ */
+function parenPositions(infos: Map<string, NodeInfo>, info: NodeInfo) {
+  const all = [...infos.values()];
+  // nodes nested inside this one that share its first (last) leaf
+  const opensInside = all.filter(
+    (o) => o.lo === info.lo && o.depth > info.depth,
+  ).length;
+  const closesInside = all.filter(
+    (o) => o.hi === info.hi && o.depth > info.depth,
+  ).length;
+  return {
+    open: PAREN_PAD + opensInside * PAREN_ADV,
+    close: PAREN_PAD + closesInside * PAREN_ADV,
+  };
+}
+
 function treeView(
   state: State,
   infos: Map<string, NodeInfo>,
@@ -846,7 +875,9 @@ function treeView(
           .filter(([child]) => child.type === "leaf")
           .map(([, leafIndex]) => {
             const a = nodePos(node.id);
-            const b = posOf(2 * leafIndex, leafDepth);
+            // stop short of the letter, clear of the parens beside it
+            const leaf = posOf(2 * leafIndex, leafDepth);
+            const b = leaf.sub(leaf.sub(a).withLen(11));
             return (
               <line
                 id={`leafedge-${leafIndex}`}
@@ -871,6 +902,45 @@ function treeView(
           {LETTERS[i]}
         </text>
       ))}
+      {/* parentheses */}
+      {nodes.map((info) => {
+        const { node, lo, hi } = info;
+        const pos = parenPositions(infos, info);
+        const paren = (kind: "open" | "close", at: Vec2) => {
+          const moves = parenMoves(state, info, kind);
+          const drag = moves.length > 0 && (() => slideSpec(d, moves));
+          return (
+            <g
+              id={`paren-${kind}-${node.id}`}
+              transform={translate(at)}
+              style={{ cursor: drag ? "grab" : "default" }}
+              dragologyOnDrag={drag}
+            >
+              <rect
+                transform={translate(-PAREN_ADV / 2, -12)}
+                width={PAREN_ADV}
+                height={24}
+                fill="transparent"
+              />
+              <text
+                textAnchor="middle"
+                dominantBaseline="middle"
+                fontSize={16}
+                fontWeight={600}
+                fill={nodeStroke(node.id)}
+              >
+                {kind === "open" ? "(" : ")"}
+              </text>
+            </g>
+          );
+        };
+        return (
+          <g id={`paren-${node.id}`}>
+            {paren("open", posOf(2 * lo, leafDepth).sub(Vec2(pos.open, 0)))}
+            {paren("close", posOf(2 * hi, leafDepth).add(Vec2(pos.close, 0)))}
+          </g>
+        );
+      })}
       {/* internal nodes */}
       {nodes.map(({ node, parent }) => (
         <g
@@ -1053,10 +1123,7 @@ function pairingView(
     <g transform={translate(PAIR_ORIGIN)}>
       {[...span.keys()].map((id) => {
         const { c, r } = arc(id);
-        const drag =
-          mode === "subtree"
-            ? () => d.between(subtreeMoves(state, id))
-            : planeDrag(state, infos, d, mode, id);
+        const drag = arcDrag(state, infos, d, mode, id);
         return (
           <g
             id={`arc-${id}`}
@@ -1078,9 +1145,88 @@ function pairingView(
           </g>
         );
       })}
-      {_.range(2 * n).map((k) => (
-        <circle transform={translate(pointX(k), 0)} r={2.5} fill={EDGE_COLOR} />
-      ))}
+      {/* the points, over every arc (arcs are layers, stacked by depth) */}
+      <g id="pair-points" dragologyZIndex={n + 1}>
+        {_.range(2 * n).map((k) => (
+          <circle
+            transform={translate(pointX(k), 0)}
+            r={2.5}
+            fill={EDGE_COLOR}
+          />
+        ))}
+      </g>
+    </g>
+  );
+}
+
+/** The drag of an arc in the pairing, or of a pair of balanced parens. */
+function arcDrag(
+  state: State,
+  infos: Map<string, NodeInfo>,
+  d: DragSpecBuilder<State>,
+  mode: PlaneDrag,
+  id: string,
+) {
+  return mode === "subtree"
+    ? () => d.between(subtreeMoves(state, id))
+    : planeDrag(state, infos, d, mode, id);
+}
+
+// The Dyck path written as balanced parentheses, "(" for an up-step and
+// ")" for a down-step. Each matched pair is one node: its arc in the
+// pairing joins the two parens, which sit right under the arc's ends.
+function balancedView(
+  state: State,
+  infos: Map<string, NodeInfo>,
+  d: DragSpecBuilder<State>,
+  n: number,
+  mode: PlaneDrag,
+): Svgx {
+  const u = PAIR_W / (2 * n);
+  const pointX = (k: number) => (k + 0.5) * u;
+  const { span } = planeLayout(state.root);
+  // Each paren carries the pair's drag itself: the group around the pair
+  // doesn't move, so it can't be what the drag tracks.
+  const paren = (
+    id: string,
+    text: string,
+    k: number,
+    drag: ReturnType<typeof arcDrag>,
+  ) => (
+    <g
+      id={`balanced-${text === "(" ? "open" : "close"}-${id}`}
+      transform={translate(pointX(k), 0)}
+      style={{ cursor: drag ? "grab" : "default" }}
+      dragologyOnDrag={drag}
+    >
+      <rect
+        transform={translate(-u / 2, -14)}
+        width={u}
+        height={28}
+        fill="transparent"
+      />
+      <text
+        textAnchor="middle"
+        dominantBaseline="middle"
+        fontSize={20}
+        fontWeight={600}
+        fill={nodeStroke(id)}
+      >
+        {text}
+      </text>
+    </g>
+  );
+  return (
+    <g transform={translate(PAIR_ORIGIN.x, BALANCED_Y)}>
+      {[...span.entries()].map(([id, { i, j }]) => {
+        const drag = arcDrag(state, infos, d, mode, id);
+        return (
+          <g id={`balanced-${id}`}>
+            {paren(id, "(", i, drag)}
+            {paren(id, ")", j, drag)}
+          </g>
+        );
+      })}
     </g>
   );
 }
@@ -1267,89 +1413,6 @@ function planeTreeView(
   );
 }
 
-function parenView(
-  state: State,
-  infos: Map<string, NodeInfo>,
-  d: DragSpecBuilder<State>,
-): Svgx {
-  const tokens = parenTokens(state.root);
-  const byEdge = new Map<string, { open: number; close: number }>();
-  tokens.forEach((t, i) => {
-    if (t.kind === "letter") return;
-    const entry = byEdge.get(t.edgeId) ?? { open: -1, close: -1 };
-    entry[t.kind] = i;
-    byEdge.set(t.edgeId, entry);
-  });
-  const nodeByEdge = new Map(
-    [...infos.values()].map((info) => [info.node.edgeId, info.node]),
-  );
-  const slot = (i: number) => translate(i * PAREN_ADV, 0);
-  const paren = (
-    id: string,
-    text: string,
-    i: number,
-    color: string,
-    onDrag: () => ReturnType<typeof d.between>,
-  ) => (
-    <g
-      id={id}
-      transform={slot(i)}
-      style={{ cursor: "grab" }}
-      dragologyOnDrag={onDrag}
-    >
-      <rect
-        transform={translate(-PAREN_ADV / 2, -14)}
-        width={PAREN_ADV}
-        height={28}
-        fill="transparent"
-      />
-      <text
-        textAnchor="middle"
-        dominantBaseline="middle"
-        fontSize={20}
-        fontWeight={600}
-        fill={color}
-      >
-        {text}
-      </text>
-    </g>
-  );
-  return (
-    <g transform={translate(PAREN_ORIGIN)}>
-      {tokens.map(
-        (t, i) =>
-          t.kind === "letter" && (
-            <text
-              id={`letter-${t.index}`}
-              transform={slot(i)}
-              textAnchor="middle"
-              dominantBaseline="middle"
-              fontSize={18}
-              fontStyle="italic"
-              fill="#334155"
-            >
-              {LETTERS[t.index]}
-            </text>
-          ),
-      )}
-      {[...byEdge.entries()].map(([edgeId, { open, close }]) => {
-        const node = nodeByEdge.get(edgeId)!;
-        const color = EDGE_COLOR;
-        const onDrag = () => {
-          const m = flipMove(state, node.id);
-          return d.between([m.from, m.to]);
-        };
-        return (
-          <g id={`paren-${edgeId}`}>
-            {paren(`paren-open-${edgeId}`, "(", open, color, onDrag)}
-            {paren(`paren-close-${edgeId}`, ")", close, color, onDrag)}
-          </g>
-        );
-      })}
-    </g>
-  );
-}
-
 function miniTriangulation(tree: Node, r: number): Svgx {
   const n = nodeCount(tree);
   const m = n + 2;
@@ -1507,10 +1570,9 @@ function makeDraggable(
         {dyckView(state, infos, d, n, dyckTiles)}
         {label(Vec2(PAIR_ORIGIN.x - 10, 215), "pairing")}
         {pairingView(state, infos, d, n, planeDrag)}
+        {balancedView(state, infos, d, n, planeDrag)}
         {label(Vec2(PAIR_ORIGIN.x - 10, PLANE_Y - 22), "plane tree")}
         {planeTreeView(state, infos, d, n, draggedId, planeDrag)}
-        {label(PAREN_ORIGIN.add(Vec2(-15, -24)), "parenthesization")}
-        {parenView(state, infos, d)}
         {label(Vec2(20, latOrigin(n).y - 30), "tamari lattice")}
         {latticeView(state, infos, d, n, draggedId, showLatticeColors)}
       </g>
@@ -1532,24 +1594,27 @@ export default demo(
       <DemoWithConfig>
         <div>
           <DemoNotes>
-            Seven views of one Catalan object, all drawn from a single state.
+            Eight views of one Catalan object, all drawn from a single state.
             Drag a <b>diagonal</b> to flip it, drag a <b>tree node</b> up to
             rotate it, slide a <b>hump</b> of the Dyck path diagonally (a
             rotation moves a whole excursion past a down-step – the Tamari move,
-            not a single peak flip), or slide a <b>parenthesis</b>. The{" "}
-            <b>plane tree</b> is a general tree: n + 1 nodes, any number of
-            children each. It&apos;s the pairing&apos;s nesting, with each node
-            under its arc. Drag a node and its subtree to any spot, or slide an{" "}
-            <b>arc</b> between the spots it can move to. That&apos;s not one
-            rotation, so the other views can change a lot, but every node keeps
-            its color. (With &ldquo;Plane tree &amp; arc drag&rdquo; set to
-            &ldquo;rotations&rdquo;, nodes and arcs move only by rotations: into
-            the left sibling, or a last child out past its parent.) Every view
-            animates the same move. Colors follow identity: each tree node
-            shares its color with its triangle, its tile of the Dyck path, its
-            arc in the pairing, and its plane-tree node. Below, the Tamari
-            lattice: drag the ring along edges to walk the flip graph (left comb
-            at the bottom, right comb at the top). With &ldquo;Color lattice
+            not a single peak flip), or slide a <b>parenthesis</b> among the
+            tree&apos;s leaves. The <b>plane tree</b> is a general tree: n + 1
+            nodes, any number of children each. It&apos;s the pairing&apos;s
+            nesting, with each node under its arc. Drag a node and its subtree
+            to any spot, or slide an <b>arc</b> between the spots it can move
+            to. That&apos;s not one rotation, so the other views can change a
+            lot, but every node keeps its color. (With &ldquo;Plane tree &amp;
+            arc drag&rdquo; set to &ldquo;rotations&rdquo;, nodes and arcs move
+            only by rotations: into the left sibling, or a last child out past
+            its parent.) The <b>balanced parens</b> under the pairing spell out
+            the Dyck path, one matched pair per arc, and drag like their arcs.
+            Every view animates the same move. Colors follow identity: each tree
+            node shares its color with its triangle, its tile of the Dyck path,
+            its parens among the leaves, its arc in the pairing, its pair of
+            balanced parens, and its plane-tree node. Below, the Tamari lattice:
+            drag the ring along edges to walk the flip graph (left comb at the
+            bottom, right comb at the top). With &ldquo;Color lattice
             edges&rdquo; on, edges are colored by which two operator slots the
             rotation re-associates – in Loday&apos;s associahedron these are
             exactly the parallel classes of edges. (These colors are unrelated
