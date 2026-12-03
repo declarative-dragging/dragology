@@ -477,7 +477,9 @@ function DraggableRendererControlled<T extends object>({
       style={{
         overflow: "visible",
         userSelect: "none",
-        touchAction: "none",
+        // Not touchAction: "none" here - that would stop the browser from
+        // scrolling the page from a tap on empty canvas. Draggable elements
+        // get it themselves, below, scoped to where a drag can start.
         ...(simulateDrag ? { pointerEvents: "none" } : {}),
       }}
       onPointerDownCapture={() => {
@@ -752,7 +754,13 @@ function postProcessForInteraction<T extends object>(
         );
         return {
           // put cursor first, so it's overriden by author-defined cursor
-          style: { cursor: "grab", ...(el.props.style || {}) },
+          style: {
+            cursor: "grab",
+            ...(el.props.style || {}),
+            // after author style, not before: this is required for a drag
+            // to start cleanly, not a cosmetic default an author should undo
+            touchAction: "none",
+          },
           onPointerDown: ctx.catchToRenderError((e: React.PointerEvent) => {
             e.stopPropagation();
             const pointer = ctx.setPointerFromEvent(e.nativeEvent);
