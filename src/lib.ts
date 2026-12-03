@@ -16,7 +16,11 @@ export type { Draggable, DraggableProps, SetState } from "./draggable";
 
 // DragSpec & builder
 export { and, inOrder, lessThan, moreThan, param } from "./DragSpec";
-export type { DragSpec, DragSpecBuilder, DragSpecMethods } from "./DragSpec";
+// DragSpecBuilder and DragSpecMethods are classes, so (unlike DragSpec, a
+// type alias) they need a real value export too, or `new DragSpecBuilder(...)`
+// type-checks but is `undefined` at runtime for anyone importing the package.
+export { DragSpecBuilder, DragSpecMethods } from "./DragSpec";
+export type { DragSpec } from "./DragSpec";
 
 // Transitions
 export type { Transition, TransitionLike } from "./transition";
